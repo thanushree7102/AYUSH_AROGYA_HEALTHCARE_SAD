@@ -9,7 +9,7 @@
 const path = require('path');
 const { openDb, uuid, now } = require('../../libs/common/db');
 
-const db = openDb(path.join(__dirname, '..', 'database'), 'platform.db', 'shared-platform');
+const db = require('../../libs/common/pgdb');
 const list = (...v) => v.map((x) => `'${x}'`).join(',');
 
 // Controlled values (report sections 3-7 and 11)

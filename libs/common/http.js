@@ -64,7 +64,7 @@ function serviceOnly(req, res, next) {
 // Idempotency-Key support (safe retries): a repeated key returns the first answer and creates nothing new.
 function idem(db) {
   const g = db.prepare('SELECT * FROM idempotency WHERE key=? AND route=?');
-  const s = db.prepare('INSERT OR REPLACE INTO idempotency VALUES (?,?,?,?)');
+  const s = db.prepare('INSERT INTO idempotency VALUES (?,?,?,?) ON CONFLICT (key, route) DO UPDATE SET status = excluded.status, response = excluded.response');
   return {
     get: (key, route) => (key ? g.get(key, route) : null),
     set: (key, route, status, out) => { if (key) s.run(key, route, status, JSON.stringify(out)); },

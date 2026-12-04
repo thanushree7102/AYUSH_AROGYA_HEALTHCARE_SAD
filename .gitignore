@@ -17,3 +17,11 @@ shared-database-template/*.db
 shared-database-template/**/*.db*
 shared-database-template/**/*.db*
 .env.example
+
+# local backups (never commit)
+*.bak
+*.bak2
+.env.bak*
+dist.bak/
+*.sqlite-backup/
+*.sqlite.bak

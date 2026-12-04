@@ -25,9 +25,16 @@ function translate(sql) {
   s = s.replace(/\?/g, () => '$' + (++i));
   return ignore ? s + ' ON CONFLICT DO NOTHING' : s;
 }
-const fix = (row) => {
+// Postgres lower-cases unquoted aliases (submittedAt -> submittedat). Restore the
+// camelCase names used in each query so code written for SQLite keeps working.
+const aliasMap = (sql) => {
+  const m = { ...CAMEL };
+  for (const w of sql.match(/\b[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*\b/g) || []) m[w.toLowerCase()] = w;
+  return m;
+};
+const fix = (row, map = CAMEL) => {
   if (!row) return row;
-  for (const k of Object.keys(row)) if (CAMEL[k]) { row[CAMEL[k]] = row[k]; delete row[k]; }
+  for (const k of Object.keys(row)) if (map[k] && map[k] !== k) { row[map[k]] = row[k]; delete row[k]; }
   return row;
 };
 const args = (p) => p.flat().map((v) => (v === undefined ? null : v));
@@ -35,9 +42,10 @@ let depth = 0;
 const db = {
   prepare(sql) {
     const t = translate(sql);
+    const map = aliasMap(sql);
     return {
-      get: (...p) => fix(call(t, args(p)).rows[0]),
-      all: (...p) => call(t, args(p)).rows.map(fix),
+      get: (...p) => fix(call(t, args(p)).rows[0], map),
+      all: (...p) => call(t, args(p)).rows.map((r) => fix(r, map)),
       run: (...p) => ({ changes: call(t, args(p)).rowCount, lastInsertRowid: null }),
     };
   },

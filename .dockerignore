@@ -1,0 +1,14 @@
+node_modules
+dist
+dist.bak
+.git
+.github
+.env
+.env.*
+*.log
+data
+storage
+*.db
+*.db-*
+*.zip
+*.pem

@@ -1,0 +1,22 @@
+# Runs the whole Siddha app (frontend + 8 backend services) in one container.
+# Secrets come from your .env file (never commit it).
+#
+# Published on host port 5100 so it does NOT clash with the pm2 app on 5000.
+# Switch to "127.0.0.1:5000:5000" only after you stop pm2 (see DOCKER.md).
+services:
+  siddha:
+    build: .
+    image: siddha-app:latest
+    container_name: siddha-app
+    env_file: .env
+    environment:
+      SERVICE_HOST: 0.0.0.0
+      DATA_ROOT: /data
+    ports:
+      - "127.0.0.1:5100:5000"
+    volumes:
+      - siddha-data:/data
+    restart: unless-stopped
+
+volumes:
+  siddha-data:

@@ -1,0 +1,40 @@
+# CD: deploys to the AWS EC2 server.
+# Runs ONLY when you click "Run workflow" in the GitHub Actions tab — never automatically.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   EC2_HOST     e.g. 15.206.127.39
+#   EC2_USER     ubuntu
+#   EC2_SSH_KEY  full contents of siddha.pem
+name: Siddha CD
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type DEPLOY to confirm'
+        required: true
+
+jobs:
+  deploy:
+    if: github.event.inputs.confirm == 'DEPLOY'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+            cd ~/AYUSH_AROGYA_HEALTHCARE_SAD
+            # keep a timestamped backup of the current code before updating
+            tar --exclude=node_modules --exclude=.git -czf ~/siddha-backup-$(date +%Y%m%d-%H%M%S).tgz .
+            git fetch origin services/siddha
+            git reset --hard origin/services/siddha
+            npm ci --no-audit --no-fund
+            npm run build
+            pm2 restart siddha
+            sleep 15
+            curl -fsS http://127.0.0.1:5000/v1/health
+            pm2 save

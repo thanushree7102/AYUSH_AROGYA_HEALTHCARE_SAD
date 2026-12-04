@@ -45,12 +45,17 @@ module.exports = function seed() {
         d = db.prepare('SELECT * FROM doctors WHERE doctor_code=?').get(code);
       }
     }
+    let existingByMobile = false;
+    if (!d) {
+      d = db.prepare('SELECT * FROM doctors WHERE mobile_number=?').get(mobile);
+      if (d) existingByMobile = true;
+    }
     if (!d) {
       const id = uuid();
       db.prepare(`INSERT INTO doctors (doctor_id,doctor_code,full_name,mobile_number,professional_email,ayush_system,profile_status,created_at)
                   VALUES (?,?,?,?,?,?, 'Approved', ?)`).run(id, code, name, mobile, email, system, t);
       d = db.prepare('SELECT * FROM doctors WHERE doctor_code=?').get(code);
-    } else {
+    } else if (!existingByMobile) {
       db.prepare("UPDATE doctors SET full_name=?, mobile_number=?, professional_email=?, ayush_system=?, profile_status='Approved' WHERE doctor_id=?")
         .run(name, mobile, email, system, d.doctor_id);
       d = db.prepare('SELECT * FROM doctors WHERE doctor_code=?').get(code);

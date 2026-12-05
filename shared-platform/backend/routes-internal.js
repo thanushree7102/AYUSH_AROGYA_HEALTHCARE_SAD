@@ -1,3 +1,4 @@
+const fs = require("fs");
 // Internal API of the Shared Platform: used ONLY by the other services (service token required, never reachable through the gateway).
 //  - /internal/auth/resolve   : gateway -> "who is this access token?"
 //  - /internal/access/check   : every service -> "may this person read/write this patient's data for this AYUSH system?"
@@ -45,27 +46,134 @@ module.exports = function install(internal, c) {
 
   // ---------- consent + role check for patient data ----------
   // body: { patient: healthId | patientId, actor: identity, system?: 'Ayurveda'..., mode: 'read' | 'write' }
-  internal.post('/access/check', (req, res) => {
+  internal.post('/access/check', async (req, res) => {
     const { patient, actor = {}, system = null, mode = 'read' } = req.body || {};
-    const p = getPatient(String(patient || ''));
-    if (!p) return res.status(404).json({ allowed: false, message: 'No patient found for this ID.' });
-    const out = (allowed, reason, extra = {}) => res.json({ allowed, reason, patient: patientView(p), ...extra });
-    if (actor.role === 'patient') {
-      if (actor.profileId === p.patient_id) return out(true, 'own record', { systems: null, actorRole: 'patient' });
-      audit(null, { actor: actor.userId, action: 'ACCESS', type: 'patient', ref: p.patient_id, result: 'Denied', reason: 'another patient' });
-      return out(false, 'You can only open your own record.');
+    const ref = String(patient || '');
+    const p = getPatient(ref);
+
+    // Keep the existing local-patient authorization path unchanged.
+    if (p) {
+      const out = (allowed, reason, extra = {}) => res.json({ allowed, reason, patient: patientView(p), ...extra });
+      if (actor.role === 'patient') {
+        if (actor.profileId === p.patient_id) return out(true, 'own record', { systems: null, actorRole: 'patient' });
+        audit(null, { actor: actor.userId, action: 'ACCESS', type: 'patient', ref: p.patient_id, result: 'Denied', reason: 'another patient' });
+        return out(false, 'You can only open your own record.');
+      }
+      if (actor.role === 'practitioner') {
+        const d = doctorByCode(actor.code);
+        const g = liveDoctor(d) ? grantsOf(p.patient_id).find((x) => x.code === d.doctor_code) : null;
+        const denied = (why) => {
+          audit(null, { actor: actor.userId, action: mode === 'write' ? 'WRITE_SENSITIVE' : 'VIEW_SENSITIVE', type: 'patient', ref: p.patient_id, result: 'Denied', reason: why });
+          return out(false, why);
+        };
+        if (!g) return denied('The patient has not shared the record with you.');
+        if (system && g.systems && !g.systems.includes(system)) return denied('The patient has not shared ' + system + ' records with you.');
+        audit(null, { actor: actor.userId, action: mode === 'write' ? 'WRITE_SENSITIVE' : 'VIEW_SENSITIVE', type: 'patient', ref: p.patient_id, reason: system || null });
+        return out(true, 'patient consent', { systems: g.systems, actorRole: 'practitioner' });
+      }
+      audit(null, { actor: actor.userId, action: 'ACCESS', type: 'patient', ref: p.patient_id, result: 'Denied', reason: 'role ' + actor.role });
+      return out(false, 'Your role cannot open patient records.');
     }
-    if (actor.role === 'practitioner') {
-      const d = doctorByCode(actor.code);
-      const g = liveDoctor(d) ? grantsOf(p.patient_id).find((x) => x.code === d.doctor_code) : null;
-      const denied = (why) => { audit(null, { actor: actor.userId, action: mode === 'write' ? 'WRITE_SENSITIVE' : 'VIEW_SENSITIVE', type: 'patient', ref: p.patient_id, result: 'Denied', reason: why }); return out(false, why); };
-      if (!g) return denied('The patient has not shared the record with you.');
-      if (system && g.systems && !g.systems.includes(system)) return denied(`The patient has not shared ${system} records with you.`);
-      audit(null, { actor: actor.userId, action: mode === 'write' ? 'WRITE_SENSITIVE' : 'VIEW_SENSITIVE', type: 'patient', ref: p.patient_id, reason: system || null });
-      return out(true, 'patient consent', { systems: g.systems, actorRole: 'practitioner' });
+
+    // Resolve a patient registered by another AYUSH service through central identity.
+    let central;
+    try {
+      const envText = fs.readFileSync('/etc/ayush-central-integration.env', 'utf8');
+      const env = {};
+      for (const line of envText.split(/\r?\n/)) {
+        const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+        if (m) env[m[1]] = m[2].replace(/^['"]|['"]$/g, '');
+      }
+      if (!env.CENTRAL_INTEGRATION_DATABASE_URL) throw new Error('Central integration database is not configured');
+      const { Client } = require('pg');
+      central = new Client({ connectionString: env.CENTRAL_INTEGRATION_DATABASE_URL, ssl: { rejectUnauthorized: false } });
+      await central.connect();
+
+      const mapped = await central.query(
+        `SELECT p.patient_id, l.external_patient_id, l.service
+         FROM shared_platform.patient_service_links l
+         JOIN shared_platform.patients p ON p.patient_id = l.patient_id
+         WHERE l.external_patient_id = $1
+            OR p.patient_id::text = $1
+         ORDER BY CASE WHEN l.service = 'unani' THEN 0 ELSE 1 END
+         LIMIT 1`,
+        [ref]
+      );
+      if (!mapped.rows.length) {
+        await central.end();
+        return res.status(404).json({ allowed: false, message: 'No patient found for this ID.' });
+      }
+
+      const remote = mapped.rows[0];
+      const remotePatient = {
+        patientId: remote.patient_id,
+        healthId: remote.external_patient_id,
+        name: null, gender: null, dob: null, mobile: null,
+        status: 'Centrally linked', allergies: '',
+        sourceService: remote.service
+      };
+      const out = (allowed, reason, extra = {}) => res.json({ allowed, reason, patient: remotePatient, ...extra });
+
+      if (actor.role !== 'practitioner') {
+        audit(null, { actor: actor.userId, action: 'ACCESS', type: 'patient', ref: remote.patient_id, result: 'Denied', reason: 'remote patient requires practitioner consent' });
+        await central.end();
+        return out(false, 'Only an authorized practitioner can access a patient registered in another service.');
+      }
+
+      const localDoctor = doctorByCode(actor.code);
+      if (!liveDoctor(localDoctor)) {
+        await central.end();
+        return out(false, 'This Siddha doctor account is not approved or active.');
+      }
+      const centralDoctorId = String(localDoctor.doctor_id || actor.code || '');
+
+      const consent = await central.query(
+        `SELECT cr.record_category, cr.expires_at
+         FROM shared_platform.consent_records cr
+         JOIN shared_platform.doctor_service_links dl ON dl.doctor_id = cr.doctor_id
+         WHERE cr.patient_id = $1
+           AND dl.service = 'siddha'
+           AND dl.external_doctor_id = $2
+           AND cr.source_service = $3
+           AND cr.revoked_at IS NULL
+           AND (cr.expires_at IS NULL OR cr.expires_at > NOW())
+         ORDER BY cr.granted_at DESC
+         LIMIT 1`,
+        [remote.patient_id, centralDoctorId, remote.service]
+      );
+
+      if (!consent.rows.length) {
+        audit(null, { actor: actor.userId, action: mode === 'write' ? 'WRITE_SENSITIVE' : 'VIEW_SENSITIVE', type: 'patient', ref: remote.patient_id, result: 'Denied', reason: 'no active central consent' });
+        await central.end();
+        return out(false, 'The patient has not shared the record with this Siddha doctor.');
+      }
+
+      let categories = consent.rows[0].record_category;
+      if (typeof categories === 'string' && categories !== 'all') {
+        try { categories = JSON.parse(categories); } catch (_) {}
+      }
+      const allowedSystems = categories === 'all' || categories == null ? null : (Array.isArray(categories) ? categories : [categories]);
+      if (system && allowedSystems && !allowedSystems.includes(system)) {
+        audit(null, { actor: actor.userId, action: mode === 'write' ? 'WRITE_SENSITIVE' : 'VIEW_SENSITIVE', type: 'patient', ref: remote.patient_id, result: 'Denied', reason: 'consent scope mismatch' });
+        await central.end();
+        return out(false, 'The patient has not shared ' + system + ' records with you.');
+      }
+
+      await central.query(
+        `INSERT INTO shared_platform.audit_logs (patient_id, doctor_id, action, source_service, created_at)
+         SELECT $1, dl.doctor_id, $2, 'siddha', NOW()
+         FROM shared_platform.doctor_service_links dl
+         WHERE dl.service = 'siddha' AND dl.external_doctor_id = $3
+         LIMIT 1`,
+        [remote.patient_id, mode === 'write' ? 'WRITE_SENSITIVE' : 'VIEW_SENSITIVE', centralDoctorId]
+      );
+      await central.end();
+      return out(true, 'active central patient consent', { systems: allowedSystems, actorRole: 'practitioner', sourceService: remote.service });
+    } catch (err) {
+      if (central) { try { await central.end(); } catch (_) {} }
+      console.error('[central patient access]', err.message);
+      return res.status(503).json({ allowed: false, message: 'Central patient authorization is temporarily unavailable.' });
     }
-    audit(null, { actor: actor.userId, action: 'ACCESS', type: 'patient', ref: p.patient_id, result: 'Denied', reason: `role ${actor.role}` });
-    return out(false, 'Your role cannot open patient records.');
   });
 
   // ---------- patient / doctor lookups ----------
@@ -73,9 +181,46 @@ module.exports = function install(internal, c) {
     const p = db.prepare('SELECT * FROM patients WHERE mobile_number = ?').get(req.params.mobile);
     return p ? res.json(patientView(p)) : res.status(404).json({ message: 'No patient with this number.' });
   });
-  internal.get('/patients/:ref', (req, res) => {
-    const p = getPatient(req.params.ref);
-    return p ? res.json(patientView(p)) : res.status(404).json({ message: 'No patient found for this ID.' });
+  internal.get('/patients/:ref', async (req, res) => {
+    const ref = String(req.params.ref || '');
+    const p = getPatient(ref);
+    if (p) return res.json(patientView(p));
+
+    let central;
+    try {
+      const env = {};
+      for (const line of fs.readFileSync('/etc/ayush-central-integration.env', 'utf8').split(/\\r?\\n/)) {
+        const m = line.match(/^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(.*?)\\s*$/);
+        if (m) env[m[1]] = m[2].replace(/^['"]|['"]$/g, '');
+      }
+      if (!env.CENTRAL_INTEGRATION_DATABASE_URL) throw new Error('Central database not configured');
+      const { Client } = require('pg');
+      central = new Client({ connectionString: env.CENTRAL_INTEGRATION_DATABASE_URL, ssl: { rejectUnauthorized: false } });
+      await central.connect();
+      const result = await central.query(
+        `SELECT p.patient_id, l.external_patient_id, l.service
+         FROM shared_platform.patient_service_links l
+         JOIN shared_platform.patients p ON p.patient_id = l.patient_id
+         WHERE l.external_patient_id = $1 OR p.patient_id::text = $1
+         ORDER BY CASE WHEN l.service = 'unani' THEN 0 ELSE 1 END
+         LIMIT 1`,
+        [ref]
+      );
+      await central.end();
+      if (!result.rows.length) return res.status(404).json({ message: 'No patient found for this ID.' });
+      const remote = result.rows[0];
+      return res.json({
+        patientId: remote.patient_id,
+        healthId: remote.external_patient_id,
+        name: null, gender: null, dob: null, mobile: null,
+        status: 'Centrally linked', allergies: '',
+        sourceService: remote.service
+      });
+    } catch (err) {
+      if (central) { try { await central.end(); } catch (_) {} }
+      console.error('[central patient lookup]', err.message);
+      return res.status(503).json({ message: 'Central patient lookup is temporarily unavailable.' });
+    }
   });
   internal.get('/patients/:ref/profile-data', (req, res) => {
     const p = getPatient(req.params.ref);

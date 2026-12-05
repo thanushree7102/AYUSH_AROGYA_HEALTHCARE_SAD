@@ -2,6 +2,9 @@
 name: Yoga CD
 
 on:
+  push:
+    branches:
+      - services/yoga-naturopathy
   workflow_dispatch:
 
 permissions:
@@ -17,6 +20,9 @@ jobs:
     runs-on: [self-hosted, linux, x64, yoga-ec2]
 
     steps:
+      - name: Wait for CI image publishing
+        run: sleep 90
+
       - name: Deploy Yoga to EC2
         run: |
           cd /home/ubuntu/yoga-deployment
@@ -25,7 +31,7 @@ jobs:
           sleep 8
           curl -fsS http://127.0.0.1:5000/health
 
-      - name: Verify all containers
+      - name: Verify containers
         run: |
           cd /home/ubuntu/yoga-deployment
           docker compose ps

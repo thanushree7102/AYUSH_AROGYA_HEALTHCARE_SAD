@@ -1,0 +1,43 @@
+
+name: Yoga CD
+
+on:
+  workflow_run:
+    workflows: ["Yoga CI"]
+    types:
+      - completed
+    branches:
+      - services/yoga-naturopathy
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yoga-ec2-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.EC2_SSH_KEY }}
+
+      - name: Add EC2 to known hosts
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy Yoga to EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh "$EC2_USER@$EC2_HOST" \
+            'cd /home/ubuntu/yoga-deployment && docker compose pull && docker compose up -d && sleep 8 && curl -fsS http://127.0.0.1:5000/health'

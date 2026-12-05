@@ -131,4 +131,108 @@ v1.post('/patients/:id/health-concerns', authenticate, (req, res) => {
     valid.filter((code) => rescope || !current.some((g) => g.code === code)).forEach((code) => grantAccess(p, u && u.user_id, doctorByCode(code), { systems: b.systems, days }));
     res.json({ sharedWith: grantsOf(p.patient_id).map((g) => g.code) });
   });
+
+  // Cross-service patient summary (consent protected)
+  const { clinical } = require('../../libs/common/internal');
+
+  v1.get('/patients/:id/summary', authenticate, async (req, res) => {
+    try {
+      if (req.user.role !== 'practitioner')
+        return forbid(res, 'Only an approved doctor can access patient records.');
+
+      const ref = String(req.params.id || '').trim();
+      const localPatient = getPatient(ref);
+
+      if (localPatient) {
+        const doctor = doctorByCode(req.user.code);
+        if (!doctor || !liveDoctor(doctor))
+          return forbid(res, 'Doctor account is not active.');
+
+        const enc = await clinical.post('/internal/encounters/ensure', {
+          patientId: localPatient.patient_id,
+          healthId: localPatient.health_id
+        });
+
+        return res.json({
+          name: localPatient.full_name,
+          healthId: localPatient.health_id,
+          consultationId: enc.ok ? enc.data.consultationId : null,
+          lastExtracted: null
+        });
+      }
+
+      const fs = require('fs');
+      let centralUrl = process.env.CENTRAL_INTEGRATION_DATABASE_URL;
+      if (!centralUrl) {
+        const envText = fs.readFileSync('/etc/ayush-central-integration.env', 'utf8');
+        const line = envText.split('\n').find(x => x.startsWith('CENTRAL_INTEGRATION_DATABASE_URL='));
+        if (line) centralUrl = line.substring(line.indexOf('=') + 1).trim().replace(/^["']|["']$/g, '');
+      }
+      if (!centralUrl)
+        return res.status(503).json({ message: 'Central integration unavailable.' });
+
+      const { Client } = require('pg');
+      const central = new Client({
+        connectionString: centralUrl,
+        ssl: { rejectUnauthorized: false }
+      });
+      await central.connect();
+
+      try {
+        const mapping = await central.query(`
+          SELECT p.patient_id
+          FROM shared_platform.patient_service_links pl
+          JOIN shared_platform.patients p ON p.patient_id = pl.patient_id
+          WHERE pl.service = 'unani' AND pl.external_patient_id = $1
+          LIMIT 1
+        `, [ref]);
+
+        if (!mapping.rows.length)
+          return res.status(404).json({ message: 'No record found for this ID.' });
+
+        const patientId = mapping.rows[0].patient_id;
+        const doctor = doctorByCode(req.user.code);
+        if (!doctor || !liveDoctor(doctor))
+          return forbid(res, 'Doctor account is not active.');
+
+        const consent = await central.query(`
+          SELECT 1
+          FROM shared_platform.consent_records cr
+          JOIN shared_platform.doctor_service_links dl ON dl.doctor_id = cr.doctor_id
+          WHERE cr.patient_id = $1
+            AND cr.source_service = 'unani'
+            AND cr.revoked_at IS NULL
+            AND (cr.expires_at IS NULL OR cr.expires_at > NOW())
+            AND dl.service = 'siddha'
+            AND dl.external_doctor_id = $2
+            AND cr.record_category = 'all'
+          LIMIT 1
+        `, [patientId, doctor.doctor_id]);
+
+        if (!consent.rows.length)
+          return res.status(403).json({ message: 'Patient has not granted access to this doctor.' });
+
+        await central.query(`
+          INSERT INTO shared_platform.audit_logs
+            (patient_id, doctor_id, action, source_service)
+          VALUES ($1, $2, 'REMOTE_PATIENT_SUMMARY_VIEWED', 'siddha')
+        `, [patientId, doctor.doctor_id]);
+
+        return res.json({
+          name: 'Unani patient',
+          healthId: ref,
+          consultationId: 'REMOTE-' + patientId,
+          lastExtracted: null,
+          sourceService: 'unani',
+          remotePatientId: patientId
+        });
+      } finally {
+        await central.end();
+      }
+    } catch (err) {
+      console.error('Patient summary error:', err.message);
+      return res.status(500).json({ message: 'Unable to load patient summary.' });
+    }
+  });
+
 };

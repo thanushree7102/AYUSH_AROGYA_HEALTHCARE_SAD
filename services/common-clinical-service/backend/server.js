@@ -16,13 +16,16 @@ const { createEvents } = require('../../../libs/common/events');
 const { SERVICES, SYSTEM_NAMES, EVENTS } = require('../../../libs/common/config');
 const crypto = require('crypto');
 
-const db = openDb(path.join(__dirname, '..', 'database'), 'clinical.db', 'common-clinical-service');
+const local = openDb(path.join(__dirname, '..', 'database'), 'clinical.db', 'common-clinical-service');
+// CLINICAL_DB=supabase keeps medical records in Supabase. Appointments, event outbox and retry keys stay in the local file.
+const USE_SUPABASE = process.env.CLINICAL_DB === 'supabase';
+const db = USE_SUPABASE ? Object.assign(require('../../../libs/common/pgdb'), { isPostgres: true }) : local;
 const STORAGE_DIR = path.resolve(process.env.CLINICAL_STORAGE_DIR || (process.env.DATA_ROOT ? path.join(process.env.DATA_ROOT, 'common-clinical-service', 'storage') : path.join(__dirname, '..', 'storage'))); // private: never served statically
 fs.mkdirSync(STORAGE_DIR, { recursive: true });
-const events = createEvents('clinical', db);
-const ix = idem(db);
+const events = createEvents('clinical', local);
+const ix = idem(local);
 
-db.exec(`
+local.exec(`
 CREATE TABLE IF NOT EXISTS encounters (
   encounter_id TEXT PRIMARY KEY,
   consultation_code TEXT NOT NULL UNIQUE,                 -- C-123456789, the id doctors use in the AYUSH forms
@@ -111,12 +114,12 @@ function createRecord(patientId, healthId, b) {
   const r = db.transaction(() => {
     db.prepare(`INSERT INTO prescriptions (prescription_id,encounter_id,patient_id,doctor_reference_id,prescription_details,instructions,issued_at) VALUES (?,?,?,?,?,?,?)`)
       .run(rx, enc.encounter_id, patientId, b.doctorId || null, JSON.stringify(meds), b.advice || '', t);
-    const ins = db.prepare(`INSERT INTO patient_records (patient_id,prescription_id,document_type,file_name,ayush_system,problem,diagnosis,prakriti,saved_at) VALUES (?,?,?,?,?,?,?,?,?)`)
-      .run(patientId, rx, b.documentType || b.docType || null, b.fileName || null, system, b.problem || '', b.diagnosis || '', b.prakriti || '', t);
+    const ins = db.prepare(`INSERT INTO patient_records (patient_id,prescription_id,document_type,file_name,ayush_system,problem,diagnosis,prakriti,saved_at) VALUES (?,?,?,?,?,?,?,?,?) RETURNING record_id`)
+      .get(patientId, rx, b.documentType || b.docType || null, b.fileName || null, system, b.problem || '', b.diagnosis || '', b.prakriti || '', t);
     rxx.onRecordCreated({ prescriptionId: rx, patientId, meds, advice: b.advice || '', problem: b.problem || '', diagnosis: b.diagnosis || '', doctorCode: b.doctorId || null, doctorName: b.doctorName || null, system, consultationCode: enc.consultation_code, at: t, uploadId: b.uploadId, fileName: b.fileName });
     return ins;
   })();
-  const recordId = `R-${r.lastInsertRowid}`;
+  const recordId = `R-${r.record_id}`;
   events.publish(EVENTS.RECORD_CREATED, patientId, { patientId, healthId, recordId, encounterId: enc.encounter_id, consultationCode: enc.consultation_code, system, problem: b.problem || '', diagnosis: b.diagnosis || '', medicines: meds, savedAt: t });
   return recordId;
 }
@@ -223,18 +226,18 @@ app.post('/appointments', authenticate, async (req, res) => {
   const a = await guard(req, res, resolveRef(b.patientId), b.system, 'write'); if (!a) return;
   const doctor = String(b.doctorId).trim();
   const slot = new Date(b.scheduledAt).toISOString();
-  const conflict = db.prepare(`SELECT 1 FROM appointments WHERE doctor_reference_id=? AND scheduled_at=? AND status NOT IN ('Cancelled','No-show')`).get(doctor, slot);
+  const conflict = local.prepare(`SELECT 1 FROM appointments WHERE doctor_reference_id=? AND scheduled_at=? AND status NOT IN ('Cancelled','No-show')`).get(doctor, slot);
   if (conflict) return res.status(409).json({ message: 'This doctor already has an appointment at that time. Please choose another slot.' });
   const id = uuid(); const t = now();
-  db.prepare(`INSERT INTO appointments (appointment_id,patient_id,patient_health_id,patient_name,doctor_reference_id,ayush_system,scheduled_at,duration_minutes,consultation_mode,reason,status,created_by_role,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'Booked',?,?,?)`)
+  local.prepare(`INSERT INTO appointments (appointment_id,patient_id,patient_health_id,patient_name,doctor_reference_id,ayush_system,scheduled_at,duration_minutes,consultation_mode,reason,status,created_by_role,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'Booked',?,?,?)`)
     .run(id, a.patient.patientId, a.patient.healthId || null, a.patient.name || a.patient.fullName || null, doctor, b.system, slot, duration, b.mode || 'In-person', str(b.reason), req.user.role, t, t);
   audit(req, { action: 'APPOINTMENT_BOOKED', type: 'appointment', ref: id, reason: b.system });
-  res.status(201).json(appointmentView(db.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(id)));
+  res.status(201).json(appointmentView(local.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(id)));
 });
 
 app.get('/patients/:id/appointments', authenticate, async (req, res) => {
   const a = await guard(req, res, resolveRef(req.params.id), null, 'read'); if (!a) return;
-  const rows = db.prepare('SELECT * FROM appointments WHERE patient_id=? ORDER BY scheduled_at DESC').all(a.patient.patientId)
+  const rows = local.prepare('SELECT * FROM appointments WHERE patient_id=? ORDER BY scheduled_at DESC').all(a.patient.patientId)
     .filter((x) => !a.systems || a.systems.includes(x.ayush_system));
   res.json({ appointments: rows.map(appointmentView), restricted: !!a.systems });
 });
@@ -243,12 +246,12 @@ app.get('/doctors/:doctorId/appointments', authenticate, async (req, res) => {
   if (req.user.role !== 'practitioner' || req.user.code !== req.params.doctorId) return forbid(res, 'You can only view your own appointments.');
   // Appointment requests expose only the minimum booking details to the assigned doctor.
   // Clinical records remain separately protected by patient consent in their own endpoints.
-  const rows = db.prepare('SELECT * FROM appointments WHERE doctor_reference_id=? ORDER BY scheduled_at').all(req.params.doctorId);
+  const rows = local.prepare('SELECT * FROM appointments WHERE doctor_reference_id=? ORDER BY scheduled_at').all(req.params.doctorId);
   res.json({ appointments: rows.map(appointmentView) });
 });
 
 app.patch('/appointments/:id', authenticate, async (req, res) => {
-  const row = db.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(req.params.id);
+  const row = local.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(req.params.id);
   if (!row) return res.status(404).json({ message: 'Appointment not found.' });
   const isPatient = req.user.role === 'patient';
   const isDoctor = req.user.role === 'practitioner' && req.user.code === row.doctor_reference_id;
@@ -264,16 +267,16 @@ app.patch('/appointments/:id', authenticate, async (req, res) => {
   if (isPatient && row.status === 'Completed') return res.status(409).json({ message: 'Completed appointments cannot be changed.' });
   const scheduledAt = b.scheduledAt ? new Date(b.scheduledAt).toISOString() : row.scheduled_at;
   if (scheduledAt !== row.scheduled_at && row.status !== 'Cancelled') {
-    const conflict = db.prepare(`SELECT 1 FROM appointments WHERE doctor_reference_id=? AND scheduled_at=? AND appointment_id<>? AND status NOT IN ('Cancelled','No-show')`).get(row.doctor_reference_id, scheduledAt, row.appointment_id);
+    const conflict = local.prepare(`SELECT 1 FROM appointments WHERE doctor_reference_id=? AND scheduled_at=? AND appointment_id<>? AND status NOT IN ('Cancelled','No-show')`).get(row.doctor_reference_id, scheduledAt, row.appointment_id);
     if (conflict) return res.status(409).json({ message: 'This doctor already has an appointment at that time.' });
   }
   const duration = b.durationMinutes === undefined ? row.duration_minutes : Number(b.durationMinutes);
   if (!Number.isInteger(duration) || duration < 10 || duration > 180) return invalid(res, { durationMinutes: 'Duration must be 10–180 minutes' });
   const status = b.status || row.status;
-  db.prepare('UPDATE appointments SET scheduled_at=?, duration_minutes=?, consultation_mode=?, reason=?, status=?, updated_at=? WHERE appointment_id=?')
+  local.prepare('UPDATE appointments SET scheduled_at=?, duration_minutes=?, consultation_mode=?, reason=?, status=?, updated_at=? WHERE appointment_id=?')
     .run(scheduledAt, duration, b.mode || row.consultation_mode, b.reason === undefined ? row.reason : str(b.reason), status, now(), row.appointment_id);
   audit(req, { action: status === 'Cancelled' ? 'APPOINTMENT_CANCELLED' : 'APPOINTMENT_UPDATED', type: 'appointment', ref: row.appointment_id, reason: status });
-  res.json(appointmentView(db.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(row.appointment_id)));
+  res.json(appointmentView(local.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(row.appointment_id)));
 });
 
 // ================= records / uploads =================
@@ -317,9 +320,9 @@ app.post('/patients/:id/prescriptions', authenticate, disk.single('file'), async
   const drop = () => { if (req.file) fs.unlink(req.file.path, () => {}); };
   const a = await guard(req, res, resolveRef(req.params.id), null, 'write'); if (!a) return drop();
   if (!req.file) return res.status(400).json({ message: 'No file received.' });
-  const r = db.prepare('INSERT INTO patient_uploads (patient_id,file_name,mime_type,size,document_reference,uploaded_at) VALUES (?,?,?,?,?,?)')
-    .run(a.patient.patientId, req.file.originalname, req.file.mimetype, req.file.size, req.file.filename, now());
-  res.status(201).json({ uploadId: `U-${r.lastInsertRowid}`, fileName: req.file.originalname });
+  const r = db.prepare('INSERT INTO patient_uploads (patient_id,file_name,mime_type,size,document_reference,uploaded_at) VALUES (?,?,?,?,?,?) RETURNING upload_id')
+    .get(a.patient.patientId, req.file.originalname, req.file.mimetype, req.file.size, req.file.filename, now());
+  res.status(201).json({ uploadId: `U-${r.upload_id}`, fileName: req.file.originalname });
 });
 
 // ================= internal (other services only) =================
@@ -349,8 +352,8 @@ internal.post('/uploads', (req, res) => {
   if (!patientId || !EXT[mime] || !base64) return res.status(400).json({ message: 'patientId, mime and base64 are required.' });
   const buf = Buffer.from(base64, 'base64'); const file = `${uuid()}${EXT[mime]}`;
   fs.writeFileSync(path.join(STORAGE_DIR, file), buf);
-  const r = db.prepare('INSERT INTO patient_uploads (patient_id,file_name,mime_type,size,document_reference,uploaded_at) VALUES (?,?,?,?,?,?)').run(patientId, fileName || `upload${EXT[mime]}`, mime, buf.length, file, now());
-  res.status(201).json({ uploadId: r.lastInsertRowid });
+  const r = db.prepare('INSERT INTO patient_uploads (patient_id,file_name,mime_type,size,document_reference,uploaded_at) VALUES (?,?,?,?,?,?) RETURNING upload_id').get(patientId, fileName || `upload${EXT[mime]}`, mime, buf.length, file, now());
+  res.status(201).json({ uploadId: r.upload_id });
 });
 internal.get('/patients/:pid/uploads/count', (req, res) => res.json({ n: db.prepare('SELECT COUNT(*) n FROM patient_uploads WHERE patient_id = ?').get(req.params.pid).n }));
 internal.delete('/patients/:pid', (req, res) => { purge(req.params.pid); res.json({ deleted: true }); });

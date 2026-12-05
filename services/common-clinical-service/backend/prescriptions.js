@@ -54,6 +54,7 @@ CREATE INDEX IF NOT EXISTS ix_visit_patient ON doctor_visits(patient_id, visit_d
 
   // Backward-compatible migration for older shared clinical.db schemas.
   // Add missing columns in-place; never drop or recreate existing patient data.
+  if (!db.isPostgres) { // SQLite-only upgrade of old local files
   function ensureColumn(table, column, declaration) {
     const columns = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
     if (!columns.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${declaration}`);
@@ -94,21 +95,22 @@ CREATE INDEX IF NOT EXISTS ix_visit_patient ON doctor_visits(patient_id, visit_d
     setVersion.run(next, row.rowid);
   }
   db.exec('CREATE INDEX IF NOT EXISTS ix_pxv_rx ON prescription_versions(prescription_id, version_no)');
+  }
 
   // ---------- doctor visits ----------
   const upsertVisit = db.prepare(`INSERT INTO doctor_visits (visit_id,patient_id,doctor_code,doctor_name,ayush_system,consultation_code,visit_date,activity,created_at)
     VALUES (?,?,?,?,?,?,?,?,?)
     ON CONFLICT(patient_id, doctor_code, visit_date, ayush_system) DO UPDATE SET
-      doctor_name = COALESCE(excluded.doctor_name, doctor_name),
-      consultation_code = COALESCE(consultation_code, excluded.consultation_code),
-      activity = CASE WHEN instr(activity, excluded.activity) = 0 THEN activity || ', ' || excluded.activity ELSE activity END`);
+      doctor_name = COALESCE(excluded.doctor_name, doctor_visits.doctor_name),
+      consultation_code = COALESCE(doctor_visits.consultation_code, excluded.consultation_code),
+      activity = CASE WHEN ${db.isPostgres ? 'strpos' : 'instr'}(doctor_visits.activity, excluded.activity) = 0 THEN doctor_visits.activity || ', ' || excluded.activity ELSE doctor_visits.activity END`);
   function recordVisit({ patientId, doctorCode, doctorName = null, system = '', consultationCode = null, activity, at }) {
     if (!patientId || !doctorCode) return;
     const t = at || now();
     upsertVisit.run(uuid(), patientId, doctorCode, doctorName || null, system || '', consultationCode || null, String(t).slice(0, 10), activity, now());
   }
   // existing data: doctors who already worked on a patient's encounter or issued a record before this feature existed
-  db.transaction(() => {
+  if (!db.isPostgres) db.transaction(() => {
     for (const e of db.prepare(`SELECT * FROM encounters WHERE doctor_reference_id IS NOT NULL`).all()) {
       recordVisit({ patientId: e.patient_id, doctorCode: e.doctor_reference_id, system: e.ayush_system, consultationCode: e.consultation_code, activity: 'Consultation', at: e.consultation_datetime || e.created_at });
     }
@@ -123,7 +125,7 @@ CREATE INDEX IF NOT EXISTS ix_visit_patient ON doctor_visits(patient_id, visit_d
   function snapshotOriginal(prescriptionId, { meds, advice, problem, diagnosis, doctorCode, doctorName, at }) {
     insertVersion.run(uuid(), prescriptionId, 1, JSON.stringify(meds || []), advice || '', problem || '', diagnosis || '', doctorCode ? 'practitioner' : 'patient', doctorCode || null, doctorName || null, null, 'Original', at || now());
   }
-  db.transaction(() => { // prescriptions saved before this feature existed get their v1 now
+  if (!db.isPostgres) db.transaction(() => { // prescriptions saved before this feature existed get their v1 now
     const missing = db.prepare(`SELECT x.*, r.problem, r.diagnosis FROM prescriptions x LEFT JOIN patient_records r ON r.prescription_id = x.prescription_id
       WHERE NOT EXISTS (SELECT 1 FROM prescription_versions v WHERE v.prescription_id = x.prescription_id)`).all();
     for (const x of missing) snapshotOriginal(x.prescription_id, { meds: JSON.parse(x.prescription_details || '[]'), advice: x.instructions, problem: x.problem, diagnosis: x.diagnosis, doctorCode: x.doctor_reference_id, at: x.issued_at });
@@ -139,7 +141,7 @@ CREATE INDEX IF NOT EXISTS ix_visit_patient ON doctor_visits(patient_id, visit_d
     }
     if (up) db.prepare('INSERT OR IGNORE INTO prescription_files (prescription_id,upload_id,linked_at) VALUES (?,?,?)').run(prescriptionId, up.upload_id, now());
   }
-  db.transaction(() => { // records saved before this feature: pair them with the upload of the same name, in the order they were saved
+  if (!db.isPostgres) db.transaction(() => { // records saved before this feature: pair them with the upload of the same name, in the order they were saved
     const todo = db.prepare(`SELECT r.patient_id, r.prescription_id, r.file_name FROM patient_records r WHERE r.file_name IS NOT NULL AND r.prescription_id IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM prescription_files f WHERE f.prescription_id = r.prescription_id) ORDER BY r.record_id`).all();
     for (const r of todo) linkFile(r.prescription_id, r.patient_id, { fileName: r.file_name, oldestFirst: true });

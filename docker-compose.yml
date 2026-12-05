@@ -1,0 +1,84 @@
+name: ayush-yoga-docker
+
+x-app: &app
+  image: ghcr.io/thanushree7102/ayush-yoga:latest
+  restart: unless-stopped
+  env_file:
+    - .env
+  environment: &common-env
+    NODE_ENV: production
+    SERVICE_HOST: 0.0.0.0
+    PORT_BASE: 5100
+    DATA_ROOT: /app/data
+    SHARED_PLATFORM_DATA_ROOT: /app/data/shared-platform
+    COMMON_CLINICAL_SERVICE_DATA_ROOT: /app/data/common-clinical-service
+    EVENT_BUS_DATA_ROOT: /app/data/event-bus
+    LONGITUDINAL_RECORD_SERVICE_DATA_ROOT: /app/data/longitudinal-record-service
+    SEED_DEMO: "0"
+    PLATFORM_STORAGE_DIR: /app/data/shared-platform/storage
+    CLINICAL_STORAGE_DIR: /app/data/common-clinical-service/storage
+    GATEWAY_URL: http://gateway:5100
+    PLATFORM_URL: http://platform:5101
+    YOGA_URL: http://yoga:5102
+    CLINICAL_URL: http://clinical:5103
+    LONGITUDINAL_URL: http://longitudinal:5104
+    INTEGRATIONS_URL: http://integrations:5105
+    BUS_URL: http://bus:5106
+  volumes:
+    - yoga_data:/app/data
+  networks:
+    - ayush_internal
+
+services:
+  gateway:
+    <<: *app
+    command: ["node", "api-gateway/backend/server.js"]
+    ports:
+      - "5000:5100"
+    depends_on:
+      - platform
+      - yoga
+      - clinical
+      - longitudinal
+      - integrations
+      - bus
+
+  platform:
+    <<: *app
+    command: ["node", "shared-platform/backend/server-postgres.js"]
+
+  yoga:
+    <<: *app
+    command: ["node", "services/yoga-naturopathy-service/backend/server.js"]
+    depends_on:
+      - platform
+      - clinical
+      - bus
+
+  clinical:
+    <<: *app
+    command: ["node", "services/common-clinical-service/backend/server-postgres.js"]
+    depends_on:
+      - platform
+      - bus
+
+  longitudinal:
+    <<: *app
+    command: ["node", "longitudinal-record-service/backend/server.js"]
+    depends_on:
+      - bus
+
+  integrations:
+    <<: *app
+    command: ["node", "integrations/backend/server.js"]
+
+  bus:
+    <<: *app
+    command: ["node", "event-bus/backend/server.js"]
+
+networks:
+  ayush_internal:
+    driver: bridge
+
+volumes:
+  yoga_data:

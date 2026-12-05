@@ -34,7 +34,11 @@ const svc = client;
 // "May this person read/write this patient's data for this AYUSH system?" Identity and consent live in the Shared Platform,
 // so every other service asks it. -> { allowed, reason, patient, systems } (never throws)
 async function checkAccess(req, { patient, system = null, mode = 'read' }) {
-  const r = await platform.post('/internal/access/check', { patient, actor: req.user, system, mode }, { requestId: req.id });
+  const r = await platform.post(
+    '/internal/access/check',
+    { patient, system, mode },
+    { requestId: req.id, identity: req.user }
+  );
   if (r.status === 503) return { allowed: false, unavailable: true, reason: r.data.message };
   return r.ok ? r.data : { allowed: false, status: r.status, reason: (r.data && r.data.message) || 'Not allowed.' };
 }

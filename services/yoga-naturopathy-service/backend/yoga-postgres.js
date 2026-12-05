@@ -644,6 +644,68 @@ module.exports = function buildYogaPostgres({ parts, strict = true }) {
     '/events',
     events.handler(async (event, client) => {
       if (
+        event.type === EVENTS.PATIENT_CREATED &&
+        event.data?.patientId &&
+        event.data?.healthId &&
+        event.data?.name &&
+        event.data?.mobile
+      ) {
+        const d = event.data;
+
+        await client.query(
+          `INSERT INTO patients (
+             patient_id, health_id, full_name, date_of_birth,
+             gender, mobile_number, mobile_verified, email,
+             address_line, city, state, postal_code,
+             account_status, created_at, updated_at
+           )
+           VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8,
+             $9, $10, $11, $12, $13, $14, $15
+           )
+           ON CONFLICT (patient_id) DO UPDATE SET
+             health_id = EXCLUDED.health_id,
+             full_name = EXCLUDED.full_name,
+             date_of_birth = EXCLUDED.date_of_birth,
+             gender = EXCLUDED.gender,
+             mobile_number = EXCLUDED.mobile_number,
+             mobile_verified = EXCLUDED.mobile_verified,
+             email = EXCLUDED.email,
+             address_line = EXCLUDED.address_line,
+             city = EXCLUDED.city,
+             state = EXCLUDED.state,
+             postal_code = EXCLUDED.postal_code,
+             account_status = EXCLUDED.account_status,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            d.patientId, d.healthId, d.name, d.dateOfBirth,
+            d.gender, d.mobile, d.mobileVerified,
+            d.email, d.addressLine, d.city, d.state,
+            d.postalCode, d.accountStatus, d.createdAt,
+            d.updatedAt
+          ]
+        );
+
+        if (d.emergencyContact?.emergencyContactId) {
+          const c = d.emergencyContact;
+
+          await client.query(
+            `INSERT INTO patient_emergency_contacts (
+               emergency_contact_id, patient_id, contact_name,
+               relationship, phone_number, is_primary, created_at
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (emergency_contact_id) DO NOTHING`,
+            [
+              c.emergencyContactId, d.patientId, c.contactName,
+              c.relationship, c.phoneNumber, c.isPrimary,
+              c.createdAt
+            ]
+          );
+        }
+      }
+
+      if (
         event.type === EVENTS.PATIENT_DELETED &&
         event.data?.patientId
       ) {
@@ -677,7 +739,7 @@ module.exports = function buildYogaPostgres({ parts, strict = true }) {
     events.subscribe(
       key,
       `${SERVICES[key].url}/internal/events`,
-      [EVENTS.PATIENT_DELETED]
+      [EVENTS.PATIENT_CREATED, EVENTS.PATIENT_DELETED]
     );
   }
 

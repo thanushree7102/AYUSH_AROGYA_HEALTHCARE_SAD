@@ -32,6 +32,7 @@ const ACCOUNT_TYPE = { patient: 'Patient', practitioner: 'Doctor', doctor: 'Doct
 const EVENTS = {
   PATIENT_CREATED: 'patient.created',
   PATIENT_DELETED: 'patient.deleted',
+  DOCTOR_CREATED: 'doctor.created',
   CONSENT_GRANTED: 'consent.granted',
   CONSENT_WITHDRAWN: 'consent.withdrawn',
   ENCOUNTER_CREATED: 'encounter.created',

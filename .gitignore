@@ -25,3 +25,8 @@ shared-database-template/**/*.db*
 dist.bak/
 *.sqlite-backup/
 *.sqlite.bak
+
+# local backups and secrets
+.env.backup*
+*.bak*
+*.before-*

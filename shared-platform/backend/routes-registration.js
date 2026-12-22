@@ -2,6 +2,7 @@
 // Doctors and clinics wait for admin approval. Administrators cannot be created by the public: an invite code is needed
 // and Super Admin can never be self-assigned.
 const { pick, str, arr, isMobile, isEmail, isDate } = require('../../libs/common/validate');
+const crypto = require('crypto');
 const { SYSTEM_NAMES, EVENTS } = require('../../libs/common/config');
 const { clinical } = require('../../libs/common/internal');
 const { idem, invalid } = require('../../libs/common/http');
@@ -55,7 +56,57 @@ async function registerPatient(req, res) {
   if (!otp.ok) return res.status(otp.status).json({ message: otp.message, errors: { otp: otp.message } });
 
   const pid = uuid(); const uid = uuid(); const t = now();
-  const healthId = uniqueCode('91-', 'patients', 'health_id', () => `${rnd(4)}-${rnd(4)}-${rnd(4)}`);
+
+  // CENTRAL_PATIENT_IDENTITY_PATCH: resolve one identity across AYUSH services.
+  const fs = require('fs');
+  const { Client } = require('pg');
+  const envText = fs.readFileSync('/etc/ayush-central-integration.env', 'utf8');
+  const envMatch = envText.match(/^CENTRAL_INTEGRATION_DATABASE_URL=(.*)$/m);
+  if (!envMatch) return res.status(503).json({message:'Central identity service is not configured'});
+  const central = new Client({connectionString:envMatch[1].trim().replace(/^['"]|['"]$/g,''),ssl:{rejectUnauthorized:false}});
+  let centralPatientId, healthId;
+  const mobileHash = crypto.createHash('sha256').update(mobile).digest('hex');
+  try {
+    await central.connect();
+    const found = await central.query(
+      'SELECT patient_id, health_id FROM shared_platform.patient_identities WHERE mobile_hash=$1',
+      [mobileHash]
+    );
+    if (found.rows.length) {
+      centralPatientId = found.rows[0].patient_id;
+      healthId = found.rows[0].health_id;
+    } else {
+      centralPatientId = uuid();
+      healthId = uniqueCode('91-', 'patients', 'health_id', () => `${rnd(4)}-${rnd(4)}-${rnd(4)}`);
+      await central.query(
+        'INSERT INTO shared_platform.patients(patient_id) VALUES($1) ON CONFLICT(patient_id) DO NOTHING',
+        [centralPatientId]
+      );
+      const created = await central.query(
+        `INSERT INTO shared_platform.patient_identities(patient_id,mobile_hash,health_id)
+         VALUES($1,$2,$3) ON CONFLICT(mobile_hash) DO NOTHING RETURNING patient_id,health_id`,
+        [centralPatientId,mobileHash,healthId]
+      );
+      if (created.rows.length) {
+        centralPatientId = created.rows[0].patient_id;
+        healthId = created.rows[0].health_id;
+      } else {
+        const retry = await central.query(
+          'SELECT patient_id,health_id FROM shared_platform.patient_identities WHERE mobile_hash=$1',
+          [mobileHash]
+        );
+        if (!retry.rows.length) throw new Error('Could not resolve central patient identity');
+        centralPatientId = retry.rows[0].patient_id;
+        healthId = retry.rows[0].health_id;
+      }
+    }
+  } catch (e) {
+    console.error('[CENTRAL IDENTITY]', e.message);
+    return res.status(503).json({message:'Central patient identity unavailable. Please retry.'});
+  } finally {
+    // Connection is reopened below for the service link.
+    await central.end().catch(()=>{});
+  }
   const masked = aadhaar ? `XXXX XXXX ${aadhaar.slice(-4)}` : null;
   db.transaction(() => {
     db.prepare(`INSERT INTO patients (patient_id,health_id,full_name,date_of_birth,gender,mobile_number,mobile_verified,email,address_line,city,state,postal_code,account_status,created_at,updated_at)
@@ -81,6 +132,26 @@ async function registerPatient(req, res) {
 
   // The first consultation (encounter) belongs to the Common Clinical Service. Ask it now; if it is down, the
   // patient.created event below makes it create the encounter as soon as it is back (registration still succeeds).
+  // Link this Siddha-local patient to the central patient identity.
+  const linkClient = new Client({connectionString:envMatch[1].trim().replace(/^['"]|['"]$/g,''),ssl:{rejectUnauthorized:false}});
+  try {
+    await linkClient.connect();
+    await linkClient.query(
+      `INSERT INTO shared_platform.patient_service_links(patient_id,service,external_patient_id)
+       SELECT $1,'siddha',$2
+       WHERE NOT EXISTS (
+         SELECT 1 FROM shared_platform.patient_service_links
+         WHERE patient_id=$1 AND service='siddha' AND external_patient_id=$2
+       )`,
+      [centralPatientId,pid]
+    );
+  } catch (e) {
+    console.error('[CENTRAL PATIENT LINK]',e.message);
+    return res.status(503).json({message:'Patient registered locally but central linking failed. Contact support before retrying.'});
+  } finally {
+    await linkClient.end().catch(()=>{});
+  }
+
   events.publish(EVENTS.PATIENT_CREATED, pid, { patientId: pid, healthId, mobile, name });
   const enc = await clinical.post('/internal/encounters/ensure', { patientId: pid, healthId }, { timeout: 4000 });
   const consultationId = enc.ok ? enc.data.consultationId : null;

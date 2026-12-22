@@ -214,6 +214,44 @@ const APPOINTMENT_STATUSES = ['Booked', 'Confirmed', 'Completed', 'Cancelled', '
 const APPOINTMENT_MODES = ['In-person', 'Video', 'Audio', 'Chat'];
 const validDateTime = (v) => typeof v === 'string' && !Number.isNaN(Date.parse(v)) && /^\d{4}-\d{2}-\d{2}T/.test(v);
 
+app.get('/doctors/:doctorId/booked', authenticate, (req, res) => {
+  const id = req.params.doctorId;
+  const botId = id === 'DR-3641-0839' ? 'D-2' : id;
+  const rows = db.prepare("SELECT scheduled_at, duration_minutes FROM appointments WHERE doctor_reference_id IN (?,?) AND status NOT IN ('Cancelled','No-show')").all(id, botId);
+  res.json(rows.map((r) => ({ at: r.scheduled_at, minutes: r.duration_minutes || 30 })));
+});
+
+app.get('/patients/:id/notifications', authenticate, async (req, res) => {
+  if (req.user.role !== 'patient') return forbid(res);
+  const a = await guard(req, res, resolveRef(req.params.id), null, 'read'); if (!a) return;
+  const list = db.prepare("SELECT appointment_id, status, scheduled_at, updated_at FROM appointments WHERE patient_id=? AND status IN ('Confirmed','Cancelled')").all(a.patient.patientId)
+    .map((x) => ({ key: x.appointment_id + x.status, type: 'appointment', status: x.status, scheduledAt: x.scheduled_at, at: x.updated_at }));
+  try {
+    recordsOf(a.patient.patientId).forEach((r, i) => {
+      const p = r.prescription || r;
+      if (p.edited && p.updatedAt) list.push({ key: 'rx' + i + p.updatedAt, type: 'prescription', at: p.updatedAt });
+    });
+  } catch (e) { console.error('[notifications]', e.message); }
+  res.json(list.sort((x, y) => new Date(y.at) - new Date(x.at)).slice(0, 20));
+});
+
+const feedbackHits = new Map();
+app.post('/feedback', (req, res) => {
+  const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
+  const hits = (feedbackHits.get(ip) || []).filter((t) => Date.now() - t < 3600000);
+  if (hits.length >= 5) return res.status(429).json({ message: 'Too many submissions. Please try again later.' });
+  const b = req.body || {};
+  const rating = Number(b.rating);
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) return res.status(400).json({ message: 'Please choose a rating from 1 to 5.' });
+  const clean = (v, n) => (typeof v === 'string' ? v.trim().slice(0, n) : '') || null;
+  try {
+    db.prepare('INSERT INTO site_feedback (feedback_id,rating,message,name,created_at) VALUES (?,?,?,?,?)')
+      .run(uuid(), rating, clean(b.message, 2000), clean(b.name, 80), now());
+  } catch (e) { console.error('[feedback]', e.message); return res.status(500).json({ message: 'Could not save feedback.' }); }
+  hits.push(Date.now()); feedbackHits.set(ip, hits);
+  res.status(201).json({ saved: true });
+});
+
 app.post('/appointments', authenticate, async (req, res) => {
   const b = req.body || {};
   if (!['patient', 'practitioner'].includes(req.user.role)) return forbid(res);
@@ -226,32 +264,52 @@ app.post('/appointments', authenticate, async (req, res) => {
   const a = await guard(req, res, resolveRef(b.patientId), b.system, 'write'); if (!a) return;
   const doctor = String(b.doctorId).trim();
   const slot = new Date(b.scheduledAt).toISOString();
-  const conflict = local.prepare(`SELECT 1 FROM appointments WHERE doctor_reference_id=? AND scheduled_at=? AND status NOT IN ('Cancelled','No-show')`).get(doctor, slot);
+  const conflict = db.prepare(`SELECT 1 FROM appointments WHERE doctor_reference_id=? AND scheduled_at=? AND status NOT IN ('Cancelled','No-show')`).get(doctor, slot);
   if (conflict) return res.status(409).json({ message: 'This doctor already has an appointment at that time. Please choose another slot.' });
   const id = uuid(); const t = now();
-  local.prepare(`INSERT INTO appointments (appointment_id,patient_id,patient_health_id,patient_name,doctor_reference_id,ayush_system,scheduled_at,duration_minutes,consultation_mode,reason,status,created_by_role,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'Booked',?,?,?)`)
+  db.prepare(`INSERT INTO appointments (appointment_id,patient_id,patient_health_id,patient_name,doctor_reference_id,ayush_system,scheduled_at,duration_minutes,consultation_mode,reason,status,created_by_role,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'Booked',?,?,?)`)
     .run(id, a.patient.patientId, a.patient.healthId || null, a.patient.name || a.patient.fullName || null, doctor, b.system, slot, duration, b.mode || 'In-person', str(b.reason), req.user.role, t, t);
   audit(req, { action: 'APPOINTMENT_BOOKED', type: 'appointment', ref: id, reason: b.system });
-  res.status(201).json(appointmentView(local.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(id)));
+  res.status(201).json(appointmentView(db.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(id)));
 });
 
 app.get('/patients/:id/appointments', authenticate, async (req, res) => {
   const a = await guard(req, res, resolveRef(req.params.id), null, 'read'); if (!a) return;
-  const rows = local.prepare('SELECT * FROM appointments WHERE patient_id=? ORDER BY scheduled_at DESC').all(a.patient.patientId)
+  const rows = db.prepare('SELECT * FROM appointments WHERE patient_id=? ORDER BY scheduled_at DESC').all(a.patient.patientId)
     .filter((x) => !a.systems || a.systems.includes(x.ayush_system));
   res.json({ appointments: rows.map(appointmentView), restricted: !!a.systems });
 });
+
+function pullBotBookings(doctorId) {
+  try {
+    const remote = require('../../../libs/common/pgdb');
+    const rows = remote.prepare('SELECT * FROM appointments WHERE doctor_reference_id=?').all(doctorId === 'DR-3641-0839' ? 'D-2' : doctorId);
+    const add = local.prepare('INSERT OR IGNORE INTO appointments (appointment_id,patient_id,patient_health_id,patient_name,doctor_reference_id,ayush_system,scheduled_at,duration_minutes,consultation_mode,reason,status,created_by_role,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+    const iso = (v) => new Date(v || Date.now()).toISOString();
+    let added = 0;
+    for (const r of rows) {
+      try {
+        if (!r.appointment_id || !r.scheduled_at) { console.log('[bot-sync] columns:', Object.keys(r).join(',')); continue; }
+        added += add.run(r.appointment_id, r.patient_id, r.patient_health_id || null, r.patient_name || null, doctorId,
+          SYSTEM_NAMES.includes(r.ayush_system) ? r.ayush_system : 'Siddha', iso(/(Z|[+-]\d\d:\d\d)$/.test(r.scheduled_at) ? r.scheduled_at : r.scheduled_at + '+05:30'), r.duration_minutes || 30, APPOINTMENT_MODES.includes(r.consultation_mode) ? r.consultation_mode : 'In-person',
+          r.reason || null, APPOINTMENT_STATUSES.includes(r.status) ? r.status : 'Booked', r.created_by_role || 'patient', iso(r.created_at), iso(r.updated_at)).changes;
+      } catch (e) { console.error('[bot-sync] skipped:', e.message); }
+    }
+    console.log('[bot-sync] found ' + rows.length + ', added ' + added);
+  } catch (e) { console.error('[bot-sync]', e.message); }
+}
 
 app.get('/doctors/:doctorId/appointments', authenticate, async (req, res) => {
   if (req.user.role !== 'practitioner' || req.user.code !== req.params.doctorId) return forbid(res, 'You can only view your own appointments.');
   // Appointment requests expose only the minimum booking details to the assigned doctor.
   // Clinical records remain separately protected by patient consent in their own endpoints.
-  const rows = local.prepare('SELECT * FROM appointments WHERE doctor_reference_id=? ORDER BY scheduled_at').all(req.params.doctorId);
+  if (req.params.doctorId === 'DR-3641-0839') db.prepare("UPDATE appointments SET doctor_reference_id=? WHERE doctor_reference_id='D-2'").run(req.params.doctorId);
+  const rows = db.prepare('SELECT * FROM appointments WHERE doctor_reference_id=? ORDER BY scheduled_at').all(req.params.doctorId);
   res.json({ appointments: rows.map(appointmentView) });
 });
 
 app.patch('/appointments/:id', authenticate, async (req, res) => {
-  const row = local.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(req.params.id);
+  const row = db.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(req.params.id);
   if (!row) return res.status(404).json({ message: 'Appointment not found.' });
   const isPatient = req.user.role === 'patient';
   const isDoctor = req.user.role === 'practitioner' && req.user.code === row.doctor_reference_id;
@@ -267,16 +325,16 @@ app.patch('/appointments/:id', authenticate, async (req, res) => {
   if (isPatient && row.status === 'Completed') return res.status(409).json({ message: 'Completed appointments cannot be changed.' });
   const scheduledAt = b.scheduledAt ? new Date(b.scheduledAt).toISOString() : row.scheduled_at;
   if (scheduledAt !== row.scheduled_at && row.status !== 'Cancelled') {
-    const conflict = local.prepare(`SELECT 1 FROM appointments WHERE doctor_reference_id=? AND scheduled_at=? AND appointment_id<>? AND status NOT IN ('Cancelled','No-show')`).get(row.doctor_reference_id, scheduledAt, row.appointment_id);
+    const conflict = db.prepare(`SELECT 1 FROM appointments WHERE doctor_reference_id=? AND scheduled_at=? AND appointment_id<>? AND status NOT IN ('Cancelled','No-show')`).get(row.doctor_reference_id, scheduledAt, row.appointment_id);
     if (conflict) return res.status(409).json({ message: 'This doctor already has an appointment at that time.' });
   }
   const duration = b.durationMinutes === undefined ? row.duration_minutes : Number(b.durationMinutes);
   if (!Number.isInteger(duration) || duration < 10 || duration > 180) return invalid(res, { durationMinutes: 'Duration must be 10–180 minutes' });
   const status = b.status || row.status;
-  local.prepare('UPDATE appointments SET scheduled_at=?, duration_minutes=?, consultation_mode=?, reason=?, status=?, updated_at=? WHERE appointment_id=?')
+  db.prepare('UPDATE appointments SET scheduled_at=?, duration_minutes=?, consultation_mode=?, reason=?, status=?, updated_at=? WHERE appointment_id=?')
     .run(scheduledAt, duration, b.mode || row.consultation_mode, b.reason === undefined ? row.reason : str(b.reason), status, now(), row.appointment_id);
   audit(req, { action: status === 'Cancelled' ? 'APPOINTMENT_CANCELLED' : 'APPOINTMENT_UPDATED', type: 'appointment', ref: row.appointment_id, reason: status });
-  res.json(appointmentView(local.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(row.appointment_id)));
+  res.json(appointmentView(db.prepare('SELECT * FROM appointments WHERE appointment_id=?').get(row.appointment_id)));
 });
 
 // ================= records / uploads =================

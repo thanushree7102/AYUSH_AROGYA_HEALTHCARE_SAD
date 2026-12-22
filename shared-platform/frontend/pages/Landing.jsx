@@ -1,3 +1,4 @@
+import WhatsAppBox from '../components/WhatsAppBox';
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { platform } from '../api/client';
@@ -128,6 +129,7 @@ export default function Landing() {
 
       <p className="muted" style={{ marginTop: 14 }}>{t(HINT[role])}</p>
       <p>{t('New here?')} <Link to="/register">{t('Create an account')}</Link></p>
+      <WhatsAppBox />
     </div></div></>
   );
 }

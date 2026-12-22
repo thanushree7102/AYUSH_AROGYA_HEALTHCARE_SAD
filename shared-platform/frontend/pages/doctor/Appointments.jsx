@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Navigate, Link } from 'react-router-dom';
 import { platform } from '../../api/client';
 import TopBar from '../../components/TopBar';
+import FreeTimes from '../../components/FreeTimes';
 import { getSession } from '../../utils/session';
 
 export default function DoctorAppointments() {
@@ -40,6 +41,7 @@ export default function DoctorAppointments() {
         </div>
         {error && <div className="banner err" role="alert">{error}</div>}
         {message && <div className="banner ok" role="status">{message}</div>}
+        <FreeTimes doctorId={doctorId} />
         <h3>Pending requests ({pending.length})</h3>
         {pending.length === 0 ? <p className="muted">No pending appointment requests.</p> : <div className="stack">
           {pending.map(a => <article className="card" key={a.appointmentId}>

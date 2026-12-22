@@ -14,7 +14,7 @@ export default function CommonClinical({ healthId, view = 'all' }) {
       <div className="card"><div className="banner err">{s.error} {s.retry && <button type="button" onClick={s.reload}>Retry</button>}</div></div>
     );
   }
-  const records = [...s.data.records].reverse();
+  const records = [...(Array.isArray(s.data?.records) ? s.data.records : [])].reverse();
   const meds = records.flatMap((r) => (r.medicines || []).filter((m) => m.name).map((m) => ({ ...m, system: r.system, savedAt: r.savedAt, recordId: r.recordId, version: r.prescriptionVersion })));
 
   return (
@@ -36,7 +36,31 @@ export default function CommonClinical({ healthId, view = 'all' }) {
           {s.data.concerns.map((c, i) => <div className="tl" key={`c${i}`}><strong>Concern:</strong> {c.symptoms}{c.duration ? ` (${c.duration})` : ''}</div>)}
         </div>
       )}
-      {view === 'all' && <DoctorPrescriptions records={records} onChanged={s.refresh} />}
+      {view === 'all' && s.data.unaniHistory?.length > 0 && (
+    <div className="card">
+      <h3>Unani Clinical History (Read-only)</h3>
+      {s.data.unaniHistory.map((r, i) => (
+        <div className="tl" key={r.recordId || i}>
+          <div className="tl-head">
+            <span className="badge">Unani</span>
+            <span className="muted">{r.date ? formatIST(r.date) : ''}</span>
+          </div>
+          {r.problem && <div><strong>Problem:</strong> {r.problem}</div>}
+          {r.diagnosis && <div><strong>Diagnosis:</strong> {r.diagnosis}</div>}
+          {r.medicines?.length > 0 && (
+            <div><strong>Medicines:</strong>
+              <ul>{r.medicines.map((m, j) => (
+                <li key={j}>{typeof m === 'string' ? m :
+                  [m.name, m.dose, m.timing, m.duration].filter(Boolean).join(' · ')}</li>
+              ))}</ul>
+            </div>
+          )}
+          {r.instructions && <div><strong>Instructions:</strong> {r.instructions}</div>}
+        </div>
+      ))}
+    </div>
+  )}
+  {view === 'all' && <DoctorPrescriptions records={records} onChanged={s.refresh} />}
       {(view === 'all' || view === 'timeline') && (
         <div className="card">
           <h3>Timeline</h3>

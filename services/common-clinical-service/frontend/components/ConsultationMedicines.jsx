@@ -10,7 +10,7 @@ export default function ConsultationMedicines({ healthId, system }) {
   const [more, setMore] = useState(false);
   if (s.loading) return <div className="card"><p>Loading...</p></div>;
   if (s.error) return <div className="card"><div className="banner err">{s.error} {s.retry && <button type="button" onClick={s.reload}>Retry</button>}</div></div>;
-  const mine = [...s.data.records].reverse().filter((r) => r.system === system && r.issuedByCode);
+  const mine = [...(Array.isArray(s.data?.records) ? s.data.records : [])].reverse().filter((r) => r.system === system && r.issuedByCode);
   return (
     <div className="card">
       <h3>Medicines &amp; prescription ({system})</h3>

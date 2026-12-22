@@ -37,7 +37,8 @@ function finish(app, name) {
 
 function listen(app, name) {
   const s = SERVICES[name];
-  return app.listen(s.port, HOST, () => console.log(`[${name}] ${s.title} listening on ${s.port}`));
+  const bindHost = (name === 'platform' || name === 'clinical') ? '0.0.0.0' : HOST;
+  return app.listen(s.port, bindHost, () => console.log(`[${name}] ${s.title} listening on ${s.port}`));
 }
 
 const forbid = (res, msg = 'Forbidden') => res.status(403).json({ message: msg });

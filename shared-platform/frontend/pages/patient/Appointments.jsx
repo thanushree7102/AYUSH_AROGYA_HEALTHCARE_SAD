@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { platform } from '../../api/client';
 import { getSession } from '../../utils/session';
 import { DOMAIN_LIST } from '../../domains';
+import SlotPicker from '../../components/SlotPicker';
 
 const toIso = (value) => {
   const d = new Date(value);
@@ -101,7 +102,7 @@ export default function Appointments() {
         </div>
         <div className="field">
           <label htmlFor="appointment-time">Date and time</label>
-          <input id="appointment-time" type="datetime-local" value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} required />
+          <SlotPicker doctorId={doctorId} duration={durationMinutes} value={scheduledAt} onChange={setScheduledAt} />
         </div>
         <div className="field">
           <label htmlFor="appointment-duration">Duration</label>

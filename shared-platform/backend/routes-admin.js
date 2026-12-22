@@ -4,6 +4,8 @@ const fs = require('fs');
 const { str } = require('../../libs/common/validate');
 const { authenticate, forbid } = require('../../libs/common/http');
 const { EVENTS } = require('../../libs/common/config');
+const { Client } = require('pg');
+const crypto = require('crypto');
 
 module.exports = function install(v1, c) {
   const { db, now, audit, adminCtx, need, doctorByCode, STORAGE_DIR, events } = c;
@@ -116,6 +118,77 @@ v1.post('/admin/decisions', authenticate, (req, res) => {
     audit(req, { actor: c.user_id, action: decision === 'start_review' ? 'REVIEW' : decision === 'approve' ? 'APPROVE' : decision === 'reject' ? 'REJECT' : 'REQUEST_INFO', type: sub.toLowerCase(), ref: row.eid, reason });
   })();
   events.publish(EVENTS.PRACTITIONER_DECIDED, id, { kind: sub, code: id, decision, status: rule.profile });
+
+  // CENTRAL_DOCTOR_APPROVAL_SYNC
+  if (sub === 'DOCTOR' && decision === 'approve') {
+    void (async () => {
+      let central;
+      try {
+        const d = db.prepare(
+          'SELECT doctor_id, full_name, ayush_system FROM doctors WHERE doctor_id=?'
+        ).get(row.eid);
+        if (!d) throw new Error('Approved doctor not found');
+
+        const service = String(d.ayush_system || '').trim().toLowerCase();
+        if (service !== 'siddha') throw new Error('Unexpected service: ' + service);
+
+        const raw = require('fs').readFileSync(
+          '/etc/ayush-central-integration.env', 'utf8'
+        );
+        const match = raw.match(/^CENTRAL_INTEGRATION_DATABASE_URL=(.*)$/m);
+        if (!match) throw new Error('Central DB configuration unavailable');
+
+        central = new Client({
+          connectionString: match[1].trim().replace(/^['"]|['"]$/g, ''),
+          ssl: { rejectUnauthorized: false }
+        });
+        await central.connect();
+
+        const existing = await central.query(
+          `SELECT doctor_id FROM shared_platform.doctor_service_links
+           WHERE service='siddha' AND external_doctor_id=$1 LIMIT 1`,
+          [String(d.doctor_id)]
+        );
+
+        const centralId = existing.rows[0]?.doctor_id || crypto.randomUUID();
+
+        await central.query(
+          `INSERT INTO shared_platform.doctors (doctor_id, display_name, created_at)
+           VALUES ($1,$2,NOW())
+           ON CONFLICT (doctor_id)
+           DO UPDATE SET display_name=EXCLUDED.display_name`,
+          [centralId, d.full_name]
+        );
+
+        const specs = db.prepare(
+          'SELECT specialization_name FROM doctor_specializations WHERE doctor_id=?'
+        ).all(d.doctor_id).map(x => x.specialization_name).join(', ');
+
+        const reg = db.prepare(
+          'SELECT registration_number FROM doctor_registrations WHERE doctor_id=? LIMIT 1'
+        ).get(d.doctor_id);
+
+        await central.query(
+          `INSERT INTO shared_platform.doctor_service_links
+           (id, doctor_id, service, external_doctor_id, specialization, registration_number, linked_at)
+           VALUES ($1,$2,'siddha',$3,$4,$5,NOW())
+           ON CONFLICT (service, external_doctor_id)
+           DO UPDATE SET doctor_id=EXCLUDED.doctor_id,
+             specialization=EXCLUDED.specialization,
+             registration_number=EXCLUDED.registration_number`,
+          [crypto.randomUUID(), centralId, String(d.doctor_id),
+           specs || null, reg?.registration_number || null]
+        );
+
+        console.log('[central] Approved Siddha doctor synced:', id);
+      } catch (e) {
+        console.error('[central] Siddha doctor sync failed:', e.message);
+      } finally {
+        if (central) await central.end().catch(() => {});
+      }
+    })();
+  }
+
   res.json({ status: rule.profile, caseStatus: rule.case });
 });
 };

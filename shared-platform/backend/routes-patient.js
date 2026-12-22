@@ -33,8 +33,48 @@ module.exports = function install(v1, c) {
   c.grantAccess = grantAccess; c.revokeAccess = revokeAccess;
 
 // ================= doctors / facilities =================
-v1.get('/doctors', authenticate, (req, res) => {
-  res.json(db.prepare(`SELECT doctor_code id, full_name name, ayush_system system, profile_status status FROM doctors WHERE profile_status IN ('Approved','Active') ORDER BY full_name`).all());
+v1.get('/doctors', authenticate, async (req, res) => {
+  const local = db.prepare(`
+    SELECT doctor_code id, full_name name, ayush_system system,
+           profile_status status
+    FROM doctors
+    WHERE profile_status IN ('Approved','Active')
+    ORDER BY full_name
+  `).all();
+
+  let central;
+  try {
+    const fs = require('fs');
+    const raw = fs.readFileSync('/etc/ayush-central-integration.env', 'utf8');
+    const match = raw.match(/^CENTRAL_INTEGRATION_DATABASE_URL=(.*)$/m);
+    if (!match) throw new Error('Central DB configuration unavailable');
+
+    const { Client } = require('pg');
+    central = new Client({
+      connectionString: match[1].trim().replace(/^['"]|['"]$/g, ''),
+      ssl: { rejectUnauthorized: false }
+    });
+    await central.connect();
+
+    const remote = await central.query(`
+      SELECT l.external_doctor_id AS id,
+             d.display_name AS name,
+             'Unani' AS system,
+             'Approved' AS status
+      FROM shared_platform.doctor_service_links l
+      JOIN shared_platform.doctors d ON d.doctor_id = l.doctor_id
+      WHERE LOWER(l.service) = 'unani'
+      ORDER BY d.display_name
+    `);
+
+    const seen = new Set(local.map(d => String(d.id)));
+    return res.json([...local, ...remote.rows.filter(d => !seen.has(String(d.id)))]);
+  } catch (e) {
+    console.error('[DOCTOR LIST CENTRAL FETCH ERROR]', e.message);
+    return res.json(local);
+  } finally {
+    if (central) await central.end().catch(() => {});
+  }
 });
 
 v1.get('/facilities/:id/practitioners', authenticate, (req, res) => {
@@ -137,11 +177,38 @@ v1.post('/patients/:id/health-concerns', authenticate, (req, res) => {
 
   v1.get('/patients/:id/summary', authenticate, async (req, res) => {
     try {
-      if (req.user.role !== 'practitioner')
-        return forbid(res, 'Only an approved doctor can access patient records.');
-
       const ref = String(req.params.id || '').trim();
       const localPatient = getPatient(ref);
+
+      // Patients may access only their own Siddha records.
+      if (req.user.role === 'patient') {
+        const p = ownPatient(req, res);
+        if (!p) return;
+
+        let clinicalData = {};
+        try {
+          const result = await clinical.get('/internal/patients/' + encodeURIComponent(p.patient_id) + '/records');
+          if (result && result.ok && result.data) clinicalData = result.data;
+        } catch (e) {
+          console.error('[SIDDHA PATIENT RECORDS]', e.message);
+        }
+
+        audit(req, { action: 'READ', type: 'patient_summary', ref: p.patient_id, result: 'Allowed' });
+
+        return res.json({
+          name: p.full_name,
+          healthId: p.health_id,
+          consultationId: clinicalData.consultationId || null,
+          records: Array.isArray(clinicalData.records) ? clinicalData.records : [],
+          uploads: Array.isArray(clinicalData.uploads) ? clinicalData.uploads : [],
+          medicalHistory: db.prepare('SELECT history_id id, condition_name conditionName, allergies, current_medications currentMedications, past_surgeries pastSurgeries, family_history familyHistory, chronic_conditions chronicConditions, previous_treatments previousTreatments, reported_by reportedBy, recorded_at recordedAt FROM patient_medical_history WHERE patient_id = ? ORDER BY recorded_at DESC').all(p.patient_id),
+          concerns: db.prepare('SELECT concern_id id, symptoms, duration, notes, recorded_at recordedAt FROM patient_health_concerns WHERE patient_id = ? ORDER BY recorded_at DESC').all(p.patient_id),
+          lastExtracted: null
+        });
+      }
+
+      if (req.user.role !== 'practitioner')
+        return forbid(res, 'Only an approved doctor can access patient records.');
 
       if (localPatient) {
         const doctor = doctorByCode(req.user.code);
@@ -153,12 +220,24 @@ v1.post('/patients/:id/health-concerns', authenticate, (req, res) => {
           healthId: localPatient.health_id
         });
 
-        return res.json({
-          name: localPatient.full_name,
-          healthId: localPatient.health_id,
-          consultationId: enc.ok ? enc.data.consultationId : null,
-          lastExtracted: null
-        });
+        let clinicalData = {};
+    try {
+      const result = await clinical.get('/internal/patients/' + encodeURIComponent(localPatient.patient_id) + '/records');
+      if (result && result.ok && result.data) clinicalData = result.data;
+    } catch (e) {
+      console.error('[SIDDHA CLINICAL RECORDS]', e.message);
+    }
+
+    return res.json({
+      name: localPatient.full_name,
+      healthId: localPatient.health_id,
+      consultationId: clinicalData.consultationId || (enc.ok ? enc.data.consultationId : null),
+      records: Array.isArray(clinicalData.records) ? clinicalData.records : [],
+      uploads: Array.isArray(clinicalData.uploads) ? clinicalData.uploads : [],
+      medicalHistory: [],
+      concerns: [],
+      lastExtracted: null
+    });
       }
 
       const fs = require('fs');
@@ -187,6 +266,11 @@ v1.post('/patients/:id/health-concerns', authenticate, (req, res) => {
           LIMIT 1
         `, [ref]);
 
+        console.log('[REMOTE SUMMARY DEBUG]', {
+          service: 'unani',
+          refLength: ref.length,
+          mappingCount: mapping.rows.length
+        });
         if (!mapping.rows.length)
           return res.status(404).json({ message: 'No record found for this ID.' });
 
@@ -195,19 +279,34 @@ v1.post('/patients/:id/health-concerns', authenticate, (req, res) => {
         if (!doctor || !liveDoctor(doctor))
           return forbid(res, 'Doctor account is not active.');
 
+        const doctorLink = await central.query(`
+          SELECT doctor_id
+          FROM shared_platform.doctor_service_links
+          WHERE service = 'siddha'
+            AND (
+              external_doctor_id = $1
+              OR external_doctor_id = $2
+              OR doctor_id::text = $1
+            )
+          LIMIT 1
+        `, [String(doctor.doctor_id), String(req.user.code || '')]);
+
+        if (!doctorLink.rows.length)
+          return res.status(403).json({ message: 'Siddha doctor is not linked to the central directory.' });
+
+        const centralDoctorId = doctorLink.rows[0].doctor_id;
+
         const consent = await central.query(`
           SELECT 1
-          FROM shared_platform.consent_records cr
-          JOIN shared_platform.doctor_service_links dl ON dl.doctor_id = cr.doctor_id
-          WHERE cr.patient_id = $1
-            AND cr.source_service = 'unani'
-            AND cr.revoked_at IS NULL
-            AND (cr.expires_at IS NULL OR cr.expires_at > NOW())
-            AND dl.service = 'siddha'
-            AND dl.external_doctor_id = $2
-            AND cr.record_category = 'all'
+          FROM shared_platform.consent_records
+          WHERE patient_id = $1
+            AND doctor_id = $2
+            AND source_service = 'unani'
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > NOW())
+            AND record_category = 'all'
           LIMIT 1
-        `, [patientId, doctor.doctor_id]);
+        `, [patientId, centralDoctorId]);
 
         if (!consent.rows.length)
           return res.status(403).json({ message: 'Patient has not granted access to this doctor.' });
@@ -216,10 +315,87 @@ v1.post('/patients/:id/health-concerns', authenticate, (req, res) => {
           INSERT INTO shared_platform.audit_logs
             (patient_id, doctor_id, action, source_service)
           VALUES ($1, $2, 'REMOTE_PATIENT_SUMMARY_VIEWED', 'siddha')
-        `, [patientId, doctor.doctor_id]);
+        `, [patientId, centralDoctorId]);
+
+        const patientColumns = await central.query(`
+          SELECT column_name
+          FROM information_schema.columns
+          WHERE table_schema = 'shared_platform'
+            AND table_name = 'patients'
+        `);
+
+        const available = new Set(patientColumns.rows.map(r => r.column_name));
+        const nameColumn = ['name', 'patient_name', 'full_name', 'display_name']
+          .find(c => available.has(c));
+
+        let patientName = 'Unani patient';
+        if (nameColumn) {
+          const profile = await central.query(
+            `SELECT "${nameColumn}" AS patient_name
+             FROM shared_platform.patients
+             WHERE patient_id = $1 LIMIT 1`,
+            [patientId]
+          );
+          patientName = profile.rows[0]?.patient_name || patientName;
+        }
+
+        let unaniHistory = [];
+        try {
+          const fs = require('fs');
+          let unaniUrl = process.env.UNANI_DATABASE_URL;
+          if (!unaniUrl) {
+            const envText = fs.readFileSync('/etc/ayush-central-integration.env', 'utf8');
+            const line = envText.split('\\n').find(x => x.startsWith('UNANI_DATABASE_URL='));
+            if (line) unaniUrl = line.substring(line.indexOf('=') + 1).trim().replace(/^['"]|['"]$/g, '');
+          }
+
+          if (unaniUrl) {
+            const { Client } = require('pg');
+            const unaniDb = new Client({
+              connectionString: unaniUrl,
+              ssl: { rejectUnauthorized: false }
+            });
+            try {
+              await unaniDb.connect();
+              const history = await unaniDb.query(`
+                SELECT r.record_id, r.document_type, r.ayush_system,
+                       r.problem, r.diagnosis, r.saved_at,
+                       p.prescription_details, p.instructions, p.issued_at
+                FROM patient_records r
+                LEFT JOIN prescriptions p ON p.prescription_id = r.prescription_id
+                WHERE r.patient_id = $1
+                ORDER BY r.record_id DESC
+              `, [patientId]);
+
+              unaniHistory = history.rows.map(r => {
+                let medicines = [];
+                try {
+                  medicines = typeof r.prescription_details === 'string'
+                    ? JSON.parse(r.prescription_details || '[]')
+                    : (r.prescription_details || []);
+                } catch (_) {}
+                return {
+                  recordId: r.record_id,
+                  documentType: r.document_type,
+                  system: r.ayush_system || 'Unani',
+                  problem: r.problem,
+                  diagnosis: r.diagnosis,
+                  date: r.issued_at || r.saved_at,
+                  medicines: Array.isArray(medicines) ? medicines : [],
+                  instructions: r.instructions || ''
+                };
+              });
+            } finally {
+              await unaniDb.end();
+            }
+          }
+        } catch (historyError) {
+          console.error('[UNANI HISTORY]', historyError.message);
+        }
 
         return res.json({
-          name: 'Unani patient',
+          name: patientName,
+          unaniHistory,
           healthId: ref,
           consultationId: 'REMOTE-' + patientId,
           lastExtracted: null,

@@ -11,9 +11,24 @@ export default function Privacy() {
   const [days, setDays] = useState('');
 
   useEffect(() => {
-    Promise.all([platform.get('/doctors'), platform.get(`/patients/${s.healthId}/summary`)])
-      .then(([d, p]) => { setDoctors(d.data); setSelected(p.data.sharedWith || []); setStatus({ state: 'idle' }); })
-      .catch(() => setStatus({ state: 'error', message: 'Could not load your sharing settings.' }));
+    let active = true;
+    platform.get('/doctors')
+      .then((d) => { if (active) setDoctors(Array.isArray(d.data) ? d.data : []); })
+      .catch((e) => console.error('[Privacy] Doctor list failed:', e.response?.status || e.message));
+
+    platform.get(`/patients/${s.healthId}/consents`)
+      .then((p) => {
+        if (!active) return;
+        setSelected((p.data || []).map((g) => g.doctorId));
+        setStatus({ state: 'idle' });
+      })
+      .catch((e) => {
+        if (!active) return;
+        console.error('[Privacy] Consent settings failed:', e.response?.status || e.message);
+        setStatus({ state: 'error', message: 'Could not load your sharing settings. Existing permissions have not been changed.' });
+      });
+
+    return () => { active = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -44,7 +59,7 @@ export default function Privacy() {
         </label>
       ))}
       </div>
-      <button type="button" onClick={save} disabled={status.state === 'saving' || status.state === 'loading'}>Save</button>
+      <button type="button" onClick={save} disabled={status.state === 'saving' || status.state === 'loading' || status.state === 'error'}>Save</button>
     </div>
   );
 }

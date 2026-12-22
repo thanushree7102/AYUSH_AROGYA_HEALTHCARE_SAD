@@ -19,20 +19,25 @@ function loadSecret() {
 const SECRET = loadSecret();
 const derive = (label) => Buffer.from(crypto.hkdfSync('sha256', SECRET, 'ayush', label, 32));
 const TOKEN_KEY = derive('token');
+const SERVICE_TOKEN_KEY = process.env.AYUSH_SERVICE_SECRET
+  ? Buffer.from(crypto.hkdfSync('sha256', Buffer.from(process.env.AYUSH_SERVICE_SECRET), 'ayush', 'service-token', 32))
+  : null;
 const FACE_KEY = derive('face-template');
 const b64 = (b) => Buffer.from(b).toString('base64url');
 
 // sign({ k: 'access', ... }, ttlSeconds) -> "payload.signature"
-function sign(payload, ttlSeconds) {
+function signWithKey(payload, ttlSeconds, key) {
   const body = b64(JSON.stringify({ ...payload, iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + ttlSeconds, n: crypto.randomBytes(6).toString('hex') }));
-  const sig = crypto.createHmac('sha256', TOKEN_KEY).update(body).digest('base64url');
+  const sig = crypto.createHmac('sha256', key).update(body).digest('base64url');
   return `${body}.${sig}`;
 }
-function verify(token) {
+function sign(payload, ttlSeconds) { return signWithKey(payload, ttlSeconds, TOKEN_KEY); }
+
+function verifyWithKey(token, key) {
   if (typeof token !== 'string' || token.length > 4000) return null;
   const [body, sig] = token.split('.');
   if (!body || !sig) return null;
-  const exp = crypto.createHmac('sha256', TOKEN_KEY).update(body).digest('base64url');
+  const exp = crypto.createHmac('sha256', key).update(body).digest('base64url');
   if (sig.length !== exp.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(exp))) return null;
   try {
     const p = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
@@ -40,9 +45,11 @@ function verify(token) {
   } catch (e) { return null; }
 }
 
+function verify(token) { return verifyWithKey(token, TOKEN_KEY); }
+
 // ---- service-to-service: a short-lived token naming the calling service (never accepted from a browser: the gateway blocks /internal) ----
-const serviceToken = (name) => sign({ k: 'svc', s: name }, 120);
-const verifyService = (token) => { const p = verify(token); return p && p.k === 'svc' ? p : null; };
+const serviceToken = (name) => { if (!SERVICE_TOKEN_KEY) throw new Error('AYUSH_SERVICE_SECRET is not configured'); return signWithKey({ k: 'svc', s: name }, 120, SERVICE_TOKEN_KEY); };
+const verifyService = (token) => { if (!SERVICE_TOKEN_KEY) return null; const p = verifyWithKey(token, SERVICE_TOKEN_KEY); return p && p.k === 'svc' ? p : null; };
 
 // ---- identity header: the gateway resolves the user's access token once and hands the downstream service a signed identity ----
 const identityHeader = (identity) => sign({ k: 'ident', ...identity }, 90);

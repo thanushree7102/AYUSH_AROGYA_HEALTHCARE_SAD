@@ -58,12 +58,14 @@ add(ANY, /^\/doctors(\/.*)?$/, 'platform', 'user');
 add(['GET'], /^\/facilities\/[^/]+\/practitioners$/, 'platform', 'user');
 add(ANY, /^\/patients\/[^/]+\/(profile|medical-history|health-concerns|consents)$/, 'platform', 'user');
 add(ANY, /^\/admin\/.*$/, 'platform', 'user');
-// Longitudinal record (timeline + consent-aware patient summary)
-add(['GET'], /^\/patients\/[^/]+\/(summary|timeline|visit-history)$/, 'longitudinal', 'user');
+// Patient summary belongs to Shared Platform; timeline/history belong to Longitudinal
+add(['GET'], /^\/patients\/[^/]+\/summary$/, 'platform', 'user');
+add(['GET'], /^\/patients\/[^/]+\/(timeline|visit-history)$/, 'longitudinal', 'user');
 add(ANY, /^\/longitudinal(\/.*)?$/, 'longitudinal', 'user', (p) => p.replace(/^\/longitudinal/, '') || '/');
 // Common clinical service
 add(ANY, /^\/records(\/.*)?$/, 'clinical', 'user');
 add(ANY, /^\/patients\/[^/]+\/(prescriptions|uploads|records)$/, 'clinical', 'user');
+add(['POST'], /^\/clinical\/feedback$/, 'clinical', 'public', (p) => p.replace(/^\/clinical/, ''));
 add(ANY, /^\/clinical(\/.*)?$/, 'clinical', 'user', (p) => p.replace(/^\/clinical/, '') || '/');
 // AYUSH domain services
 for (const k of ['ayurveda', 'yoga', 'unani', 'siddha', 'homoeopathy']) add(ANY, new RegExp(`^/${k}(/.*)?$`), k, 'user', (p) => p.replace(new RegExp(`^/${k}`), '') || '/');

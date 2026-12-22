@@ -56,7 +56,7 @@ add(['POST'], /^\/auth\/(logout|refresh)$/, 'platform', 'user');
 add(['GET'], /^\/me$/, 'platform', 'user');
 add(ANY, /^\/doctors(\/.*)?$/, 'platform', 'user');
 add(['GET'], /^\/facilities\/[^/]+\/practitioners$/, 'platform', 'user');
-add(ANY, /^\/patients\/[^/]+\/(profile|medical-history|health-concerns|consents)$/, 'platform', 'user');
+add(ANY, /^\/patients\/[^/]+\/(profile|medical-history|health-concerns|consents|other-records)$/, 'platform', 'user');
 add(ANY, /^\/admin\/.*$/, 'platform', 'user');
 // Patient summary belongs to Shared Platform; timeline/history belong to Longitudinal
 add(['GET'], /^\/patients\/[^/]+\/summary$/, 'platform', 'user');

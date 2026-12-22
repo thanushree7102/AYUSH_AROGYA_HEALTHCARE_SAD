@@ -128,6 +128,16 @@ v1.get('/patients/:id/profile', authenticate, (req, res) => {
     concerns: db.prepare('SELECT concern_id id, symptoms, duration, notes, recorded_at recordedAt FROM patient_health_concerns WHERE patient_id = ? ORDER BY recorded_at DESC').all(p.patient_id),
   });
 });
+v1.get('/patients/:id/other-records', authenticate, async (req, res) => {
+  const p = ownPatient(req, res); if (!p) return;
+  try {
+    const remoteHistory = require('./remote-history');
+    res.json(await remoteHistory({ healthId: p.health_id, mobile: p.mobile_number, dob: p.date_of_birth }));
+  } catch (e) {
+    console.error('[OTHER RECORDS]', e.message);
+    res.status(500).json({ message: 'Could not load records from other systems.' });
+  }
+});
 v1.post('/patients/:id/medical-history', authenticate, (req, res) => {
   const p = ownPatient(req, res); if (!p) return;
   const b = req.body || {};
